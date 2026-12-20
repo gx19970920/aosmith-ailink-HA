@@ -5,7 +5,7 @@ invoke_method:
     device_id:
       name: Device ID
       description: AILink deviceId. Optional when device_id is configured in the integration.
-      required: true
+      required: false
       selector:
         text:
     method:
@@ -56,3 +56,33 @@ start_24h_quick_wash:
       required: false
       selector:
         text:
+stop_quick_wash:
+  name: Stop quick wash
+  description: Stop quick wash / zero-cold-water cruise mode using SetCruiseOnOff CommandValue 0.
+  fields:
+    device_id:
+      name: Device ID
+      description: Optional when device_id is configured in the integration.
+      required: false
+      selector:
+        text:
+set_quick_wash_mode:
+  name: Set quick wash mode
+  description: Set quick wash / zero-cold-water cruise mode to off, one_key, or 24h.
+  fields:
+    device_id:
+      name: Device ID
+      description: Optional when device_id is configured in the integration.
+      required: false
+      selector:
+        text:
+    mode:
+      name: Mode
+      description: Target quick-wash mode (off, one_key, or 24h).
+      required: true
+      selector:
+        select:
+          options:
+            - off
+            - one_key
+            - 24h

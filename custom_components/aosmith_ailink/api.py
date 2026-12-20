@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+import inspect
 import json as jsonlib
 import logging
 from typing import Any
@@ -21,28 +21,52 @@ from .const import (
     ENDPOINT_LOGIN,
     ENDPOINT_REALTIME,
     ENDPOINT_USER_DEVICE_LIST,
+    QUICK_WASH_24H,
+    QUICK_WASH_OFF,
+    QUICK_WASH_ONE_KEY,
+)
+from .models import (
+    AOSmithDevice,
+    AOSmithDiscoveryResult,
+    AOSmithFamily,
+    ONLINE_STATE_KEYS,
+    clean_str,
+    coerce_online,
+    lookup,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+TokenUpdateCallback = Callable[[str], Awaitable[None] | None]
+
+AUTH_ERROR_KEYWORDS = (
+    "token",
+    "未登录",
+    "unauthorized",
+    "expired",
+    "invalid auth",
+    "auth fail",
+    "失效",
+    "过期",
+    "认证",
+    "重新登录",
+)
+
+USER_ID_KEYS = ("userId", "user_id", "ownerUserId", "createUserId", "uid")
+MOBILE_KEYS = ("currUserMobile", "userMobile", "mobile", "phone", "phoneNumber", "tel")
+TOKEN_KEYS = ("accessToken", "access_token", "token", "userToken")
 
 
 class AOSmithApiError(Exception):
     """Raised when the AILink cloud returns an error."""
 
 
-@dataclass(slots=True)
-class AOSmithDevice:
-    """Normalized device data with the original payload preserved."""
-
-    device_id: str
-    name: str
-    model: str | None
-    online: bool | None
-    raw: dict[str, Any]
+class AOSmithAuthError(AOSmithApiError):
+    """Raised when AILink cloud authentication or token validation fails."""
 
 
 class AOSmithClient:
-    """Small async client for the cloud APIs found in the Android APK."""
+    """Async client for the A. O. Smith China AILink cloud APIs."""
 
     def __init__(
         self,
@@ -58,18 +82,20 @@ class AOSmithClient:
         device_id: str | None = None,
         timeout: int = 20,
         verify_ssl: bool = True,
+        on_token_update: TokenUpdateCallback | None = None,
     ) -> None:
         self._session = session
         self._base_url = base_url.rstrip("/")
-        self._username = username
-        self._mobile = mobile or username
-        self._password = password
-        self._access_token = access_token
-        self._family_id = family_id
-        self._user_id = user_id
-        self._device_id = device_id
+        self._username = clean_str(username)
+        self._mobile = clean_str(mobile) or self._username
+        self._password = password or None
+        self._access_token = clean_str(access_token)
+        self._family_id = clean_str(family_id)
+        self._user_id = clean_str(user_id)
+        self._device_id = clean_str(device_id)
         self._timeout = ClientTimeout(total=timeout)
         self._verify_ssl = verify_ssl
+        self._on_token_update = on_token_update
 
     @property
     def access_token(self) -> str | None:
@@ -83,19 +109,68 @@ class AOSmithClient:
 
         return self._device_id
 
+    @property
+    def family_id(self) -> str | None:
+        """Return the configured or discovered family id."""
+
+        return self._family_id
+
+    @property
+    def user_id(self) -> str | None:
+        """Return the configured or discovered user id."""
+
+        return self._user_id
+
+    @property
+    def mobile(self) -> str | None:
+        """Return the configured or discovered mobile number."""
+
+        return self._mobile
+
+    @property
+    def verify_ssl(self) -> bool:
+        """Return whether SSL certificates are verified."""
+
+        return self._verify_ssl
+
+    async def _notify_token_update(self, token: str) -> None:
+        """Invoke the optional token-persistence callback."""
+
+        if not self._on_token_update:
+            return
+        try:
+            result = self._on_token_update(token)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Failed to persist refreshed AILink access token: %s", err)
+
     async def async_login(self) -> dict[str, Any]:
         """Login with mobile/password if the account allows password login."""
 
         if not self._username or not self._password:
-            raise AOSmithApiError("username/password not configured")
+            raise AOSmithAuthError("username/password not configured")
 
-        # The APK exposes /user/login and strings named mobile/password/haxPassWord.
-        # Some accounts may require SMS/Tencent captcha; in that case use token mode.
         payload = {"mobile": self._username, "password": self._password}
         data = await self._request("POST", ENDPOINT_LOGIN, json=payload, auth=False)
-        token = _find_first(data, ("accessToken", "access_token", "token", "userToken"))
-        if token:
-            self._access_token = str(token)
+        token = clean_str(_find_first_nested(data, TOKEN_KEYS))
+        if not token:
+            raise AOSmithAuthError("Login response did not contain an access token")
+
+        previous_token = self._access_token
+        self._access_token = token
+
+        discovered_user_id = clean_str(_find_first_nested(data, USER_ID_KEYS))
+        if discovered_user_id and not self._user_id:
+            self._user_id = discovered_user_id
+
+        discovered_mobile = clean_str(_find_first_nested(data, MOBILE_KEYS))
+        if discovered_mobile and not self._mobile:
+            self._mobile = discovered_mobile
+
+        if token != previous_token:
+            await self._notify_token_update(token)
+
         return data
 
     async def async_get_families(self) -> dict[str, Any]:
@@ -103,33 +178,58 @@ class AOSmithClient:
 
         try:
             return await self._request("POST", ENDPOINT_FAMILY_LIST, json={})
+        except AOSmithAuthError:
+            raise
         except AOSmithApiError:
             return await self._request("POST", ENDPOINT_FAMILY_INDEX, json={})
 
-    async def async_get_devices(self) -> list[AOSmithDevice]:
+    async def async_get_devices(
+        self,
+        *,
+        family_id: str | None = None,
+        filter_configured: bool = True,
+    ) -> list[AOSmithDevice]:
         """Fetch and normalize devices."""
 
+        effective_family_id = family_id if family_id is not None else self._family_id
         payload: dict[str, Any] = {}
-        if self._family_id:
-            payload["familyId"] = self._family_id
+        if effective_family_id:
+            payload["familyId"] = effective_family_id
+
+        endpoints = (
+            (
+                ENDPOINT_DEVICE_CURR_INFO,
+                ENDPOINT_HOMEPAGE_V2,
+                ENDPOINT_DEVICE_LIST,
+                ENDPOINT_USER_DEVICE_LIST,
+            )
+            if filter_configured and self._device_id
+            else (
+                ENDPOINT_HOMEPAGE_V2,
+                ENDPOINT_DEVICE_LIST,
+                ENDPOINT_USER_DEVICE_LIST,
+                ENDPOINT_DEVICE_CURR_INFO,
+            )
+        )
 
         errors: list[Exception] = []
-        for endpoint in (
-            ENDPOINT_DEVICE_CURR_INFO,
-            ENDPOINT_HOMEPAGE_V2,
-            ENDPOINT_DEVICE_LIST,
-            ENDPOINT_USER_DEVICE_LIST,
-        ):
+        for endpoint in endpoints:
             try:
                 request_payload = dict(payload)
-                if endpoint == ENDPOINT_DEVICE_CURR_INFO and self._device_id:
+                if endpoint == ENDPOINT_DEVICE_CURR_INFO and filter_configured and self._device_id:
                     request_payload["deviceId"] = self._device_id
                 data = await self._request("POST", endpoint, json=request_payload)
+            except AOSmithAuthError:
+                raise
             except AOSmithApiError as err:
                 errors.append(err)
                 continue
+
             devices = _extract_devices(data)
-            if self._device_id:
+            if effective_family_id:
+                for dev in devices:
+                    dev.raw.setdefault("familyId", effective_family_id)
+            if filter_configured and self._device_id:
                 devices = [dev for dev in devices if dev.device_id == self._device_id]
             if devices:
                 return devices
@@ -137,6 +237,72 @@ class AOSmithClient:
         if errors:
             raise AOSmithApiError("; ".join(str(err) for err in errors))
         return []
+
+    async def async_discover_account(self) -> AOSmithDiscoveryResult:
+        """Validate credentials and discover user_id, families, mobile, and devices."""
+
+        login_data: dict[str, Any] | None = None
+        if not self._access_token and self._username and self._password:
+            login_data = await self.async_login()
+        elif not self._access_token:
+            raise AOSmithAuthError("Access token or username/password is required")
+
+        user_id = self._user_id
+        mobile = self._mobile or self._username
+        if login_data:
+            user_id = user_id or clean_str(_find_first_nested(login_data, USER_ID_KEYS))
+            mobile = mobile or clean_str(_find_first_nested(login_data, MOBILE_KEYS))
+
+        families: list[AOSmithFamily] = []
+        family_error: AOSmithApiError | None = None
+        try:
+            family_data = await self.async_get_families()
+            families = _extract_families(family_data)
+            user_id = user_id or clean_str(_find_first_nested(family_data, USER_ID_KEYS))
+            mobile = mobile or clean_str(_find_first_nested(family_data, MOBILE_KEYS))
+        except AOSmithAuthError:
+            raise
+        except AOSmithApiError as err:
+            family_error = err
+
+        discovered_devices: dict[str, AOSmithDevice] = {}
+        device_error: AOSmithApiError | None = None
+        target_family_ids: list[str | None] = [fam.family_id for fam in families]
+        if self._family_id and self._family_id not in target_family_ids:
+            target_family_ids.insert(0, self._family_id)
+        if not target_family_ids:
+            target_family_ids = [None]
+
+        for fid in target_family_ids:
+            try:
+                devices = await self.async_get_devices(family_id=fid, filter_configured=False)
+            except AOSmithAuthError:
+                raise
+            except AOSmithApiError as err:
+                device_error = err
+                continue
+            for device in devices:
+                if fid:
+                    device.raw.setdefault("familyId", fid)
+                discovered_devices.setdefault(device.device_id, device)
+                user_id = user_id or clean_str(lookup(device.raw, USER_ID_KEYS))
+                mobile = mobile or clean_str(lookup(device.raw, MOBILE_KEYS))
+
+        if not families and not discovered_devices and family_error and device_error:
+            raise AOSmithApiError(f"{family_error}; {device_error}")
+
+        self._user_id = user_id
+        self._mobile = mobile
+        if not self._family_id and families:
+            self._family_id = families[0].family_id
+
+        return AOSmithDiscoveryResult(
+            access_token=self._access_token,
+            user_id=user_id,
+            mobile=mobile,
+            families=families,
+            devices=list(discovered_devices.values()),
+        )
 
     async def async_get_realtime(self, device_id: str) -> dict[str, Any]:
         """Ask the cloud for realtime data if the endpoint is enabled."""
@@ -194,7 +360,7 @@ class AOSmithClient:
                 "productType": product_type,
                 "deviceType": device_type,
                 "inputData": {
-                    "CommandValue": str(int(temperature)),
+                    "CommandValue": str(int(round(temperature))),
                     "CommandType": "0",
                 },
             },
@@ -217,7 +383,7 @@ class AOSmithClient:
                 "productType": product_type,
                 "deviceType": device_type,
                 "inputData": {
-                    "CommandValue": str(int(temperature)),
+                    "CommandValue": str(int(round(temperature))),
                     "CommandType": "1",
                 },
             },
@@ -253,7 +419,7 @@ class AOSmithClient:
     ) -> dict[str, Any]:
         """Start one-key or 24-hour quick wash."""
 
-        if mode not in {"one_key", "24h"}:
+        if mode not in {QUICK_WASH_ONE_KEY, QUICK_WASH_24H}:
             raise AOSmithApiError(f"unsupported quick wash mode: {mode}")
         return await self.async_invoke_method(
             device_id,
@@ -262,7 +428,7 @@ class AOSmithClient:
                 "productType": product_type,
                 "deviceType": device_type,
                 "invokeChannel": "0",
-                "inputData": {"CommandValue": "1" if mode == "one_key" else "2"},
+                "inputData": {"CommandValue": "1" if mode == QUICK_WASH_ONE_KEY else "2"},
             },
         )
 
@@ -284,6 +450,29 @@ class AOSmithClient:
                 "invokeChannel": "0",
                 "inputData": {"CommandValue": "0"},
             },
+        )
+
+    async def async_set_quick_wash_mode(
+        self,
+        device_id: str,
+        mode: str,
+        *,
+        product_type: str = "24",
+        device_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Set quick-wash cruise mode to 'off', 'one_key', or '24h'."""
+
+        if mode == QUICK_WASH_OFF:
+            return await self.async_stop_quick_wash(
+                device_id,
+                product_type=product_type,
+                device_type=device_type,
+            )
+        return await self.async_start_quick_wash(
+            device_id,
+            mode,
+            product_type=product_type,
+            device_type=device_type,
         )
 
     def _build_service_payload(
@@ -338,7 +527,7 @@ class AOSmithClient:
             raise AOSmithApiError(
                 "Cannot send command because required config fields are missing: "
                 + ", ".join(missing)
-                + ". Delete and re-add the integration, or reconfigure it, and fill mobile/user_id/family_id/device_id."
+                + ". Reconfigure the integration and fill mobile/user_id/family_id/device_id."
             )
 
     async def _request(
@@ -374,10 +563,20 @@ class AOSmithClient:
                     ssl=self._verify_ssl,
                 )
                 text = await response.text()
-                if response.status in (401, 403) and auth and self._username and self._password and not retry:
-                    _LOGGER.info("AILink access token expired (HTTP %s), attempting re-login...", response.status)
-                    await self.async_login()
-                    return await self._request(method, path, json=json, auth=auth, retry=True)
+                if response.status in (401, 403):
+                    if auth and self._username and self._password and not retry:
+                        _LOGGER.info(
+                            "AILink access token expired (HTTP %s), attempting re-login",
+                            response.status,
+                        )
+                        try:
+                            await self.async_login()
+                        except AOSmithApiError as login_err:
+                            raise AOSmithAuthError(
+                                f"Automatic re-login failed after HTTP {response.status}: {login_err}"
+                            ) from login_err
+                        return await self._request(method, path, json=json, auth=auth, retry=True)
+                    raise AOSmithAuthError(f"{path} HTTP {response.status}: {text[:300]}")
                 if response.status >= 400:
                     raise AOSmithApiError(f"{path} HTTP {response.status}: {text[:300]}")
                 try:
@@ -390,25 +589,89 @@ class AOSmithClient:
         if not isinstance(data, dict):
             raise AOSmithApiError(f"{path} returned unexpected payload: {type(data).__name__}")
 
-        code = _find_first(data, ("code", "status", "resultCode"))
+        code = lookup(data, ("code", "status", "resultCode"), skip_empty=False)
         if code not in (None, 0, "0", 200, "200", True):
-            message = str(_find_first(data, ("message", "msg", "error", "errorMsg")) or data)
-            if (
-                auth
-                and self._username
-                and self._password
-                and not retry
-                and any(t in message.lower() for t in ("token", "未登录", "unauthorized", "expired", "invalid"))
-            ):
-                _LOGGER.info("AILink token rejected (%s: %s), attempting re-login...", code, message)
-                try:
-                    await self.async_login()
+            message = str(
+                lookup(data, ("message", "msg", "error", "errorMsg"), skip_empty=False) or data
+            )
+            is_auth_failure = path == ENDPOINT_LOGIN or _is_auth_error(code, message)
+            if is_auth_failure:
+                if auth and self._username and self._password and not retry:
+                    _LOGGER.info(
+                        "AILink token rejected (%s: %s), attempting re-login",
+                        code,
+                        message,
+                    )
+                    try:
+                        await self.async_login()
+                    except AOSmithApiError as login_err:
+                        raise AOSmithAuthError(
+                            f"Automatic re-login failed: {login_err}"
+                        ) from login_err
                     return await self._request(method, path, json=json, auth=auth, retry=True)
-                except Exception as login_err:
-                    _LOGGER.warning("Automatic re-login failed: %s", login_err)
+                raise AOSmithAuthError(f"{path} returned {code}: {message}")
             raise AOSmithApiError(f"{path} returned {code}: {message}")
-        _LOGGER.debug("AILink %s response: %s", path, data)
+
+        _LOGGER.debug("AILink %s request succeeded", path)
         return data
+
+
+def _is_auth_error(code: Any, message: str) -> bool:
+    """Return True if a cloud business error indicates authentication failure."""
+
+    if str(code).strip() in {"401", "403"}:
+        return True
+    lowered = message.lower()
+    return any(keyword in lowered for keyword in AUTH_ERROR_KEYWORDS)
+
+
+def _find_first_nested(data: Any, keys: tuple[str, ...]) -> Any:
+    """Find the first matching key in a nested JSON structure."""
+
+    if isinstance(data, Mapping):
+        direct = lookup(data, keys)
+        if direct is not None:
+            return direct
+        for value in data.values():
+            found = _find_first_nested(value, keys)
+            if found is not None:
+                return found
+    elif isinstance(data, list):
+        for item in data:
+            found = _find_first_nested(item, keys)
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_families(data: Mapping[str, Any]) -> list[AOSmithFamily]:
+    """Find family-like dictionaries in a nested API response."""
+
+    families: dict[str, AOSmithFamily] = {}
+
+    def walk(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                walk(item)
+            return
+        if isinstance(value, Mapping):
+            family_id = clean_str(lookup(value, ("familyId", "family_id")))
+            if not family_id and lookup(value, ("familyName", "homeName")):
+                family_id = clean_str(lookup(value, ("id",)))
+            if family_id:
+                name = (
+                    clean_str(lookup(value, ("familyName", "homeName", "name", "nickName")))
+                    or family_id
+                )
+                families.setdefault(
+                    family_id,
+                    AOSmithFamily(family_id=family_id, name=name, raw=dict(value)),
+                )
+            for item in value.values():
+                walk(item)
+
+    walk(data.get("data", data))
+    return list(families.values())
 
 
 def _extract_devices(data: Mapping[str, Any]) -> list[AOSmithDevice]:
@@ -421,14 +684,16 @@ def _extract_devices(data: Mapping[str, Any]) -> list[AOSmithDevice]:
             for item in value:
                 walk(item)
             return
-        if isinstance(value, dict):
-            if _find_first(value, ("deviceId", "devId", "id", "g4Id")) and (
-                _find_first(value, ("deviceName", "name", "productName", "modelName"))
-                or _find_first(value, ("online", "isOnline", "netState"))
-                or _find_first(value, ("productModel", "productMajorClassCode"))
-                or isinstance(value.get("appDeviceStatusInfoEntity"), dict)
-                or isinstance(value.get("statusInfo"), str)
-            ):
+        if isinstance(value, Mapping):
+            has_device_id = lookup(value, ("deviceId", "devId", "id", "g4Id")) is not None
+            has_device_hint = (
+                lookup(value, ("deviceName", "name", "productName", "modelName")) is not None
+                or lookup(value, ONLINE_STATE_KEYS) is not None
+                or lookup(value, ("productModel", "productMajorClassCode")) is not None
+                or isinstance(value.get("appDeviceStatusInfoEntity"), Mapping)
+                or isinstance(value.get("statusInfo"), (str, Mapping))
+            )
+            if has_device_id and has_device_hint:
                 candidates.append(dict(value))
             for item in value.values():
                 walk(item)
@@ -437,71 +702,72 @@ def _extract_devices(data: Mapping[str, Any]) -> list[AOSmithDevice]:
 
     devices: dict[str, AOSmithDevice] = {}
     for raw in candidates:
-        device_id = str(_find_first(raw, ("deviceId", "devId", "id", "g4Id")))
+        device_id = clean_str(lookup(raw, ("deviceId", "devId", "id", "g4Id")))
+        if not device_id:
+            continue
         merged_raw = _merge_status_payload(raw)
-        name = str(_find_first(merged_raw, ("deviceName", "name", "productName", "nickName")) or device_id)
-        model = _find_first(merged_raw, ("deviceModel", "model", "modelName", "productModel", "productName", "productId"))
-        online_value = _find_first(raw, ("online", "isOnline", "netState", "status"))
+        name = (
+            clean_str(lookup(merged_raw, ("deviceName", "name", "productName", "nickName")))
+            or device_id
+        )
+        model = clean_str(
+            lookup(
+                merged_raw,
+                ("deviceModel", "model", "modelName", "productModel", "productName", "productId"),
+            )
+        )
+        online_value = lookup(raw, ONLINE_STATE_KEYS)
+        if online_value is None and isinstance(raw.get("appDeviceStatusInfoEntity"), Mapping):
+            online_value = lookup(raw["appDeviceStatusInfoEntity"], ONLINE_STATE_KEYS)
         devices[device_id] = AOSmithDevice(
             device_id=device_id,
             name=name,
-            model=str(model) if model is not None else None,
-            online=_coerce_online(online_value),
+            model=model,
+            online=coerce_online(online_value),
             raw=merged_raw,
         )
     return list(devices.values())
 
 
 def _merge_status_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Flatten statusInfo.events[0].outputData into the raw device payload."""
+    """Flatten statusInfo.profile and all statusInfo.events[*].outputData into raw."""
 
     merged = dict(raw)
     status_info = raw.get("statusInfo")
     status_entity = raw.get("appDeviceStatusInfoEntity")
     if not status_info and isinstance(status_entity, Mapping):
         status_info = status_entity.get("statusInfo")
-        merged.update({f"status_{key}": value for key, value in status_entity.items() if key != "statusInfo"})
+        merged.update(
+            {f"status_{key}": value for key, value in status_entity.items() if key != "statusInfo"}
+        )
 
-    if isinstance(status_info, str) and status_info:
+    status: Mapping[str, Any] | None = None
+    if isinstance(status_info, str) and status_info.strip():
         try:
-            status = jsonlib.loads(status_info)
+            parsed = jsonlib.loads(status_info)
         except ValueError:
             return merged
-        profile = status.get("profile")
-        if isinstance(profile, Mapping):
-            merged.update({f"profile_{key}": value for key, value in profile.items()})
-            for key, value in profile.items():
-                merged.setdefault(key, value)
-        events = status.get("events")
-        if isinstance(events, list) and events:
-            output_data = events[0].get("outputData") if isinstance(events[0], Mapping) else None
+        if isinstance(parsed, Mapping):
+            status = parsed
+    elif isinstance(status_info, Mapping):
+        status = status_info
+
+    if not status:
+        return merged
+
+    profile = status.get("profile")
+    if isinstance(profile, Mapping):
+        merged.update({f"profile_{key}": value for key, value in profile.items()})
+        for key, value in profile.items():
+            merged.setdefault(key, value)
+
+    events = status.get("events")
+    if isinstance(events, list):
+        for event in events:
+            if not isinstance(event, Mapping):
+                continue
+            output_data = event.get("outputData")
             if isinstance(output_data, Mapping):
                 merged.update(output_data)
+
     return merged
-
-
-def _find_first(data: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    """Return the first matching value, case-insensitively."""
-
-    lowered = {str(key).lower(): value for key, value in data.items()}
-    for key in keys:
-        if key in data:
-            return data[key]
-        if key.lower() in lowered:
-            return lowered[key.lower()]
-    return None
-
-
-def _coerce_online(value: Any) -> bool | None:
-    """Coerce common online flags."""
-
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"1", "true", "online", "on", "yes", "connected"}:
-        return True
-    if text in {"0", "false", "offline", "off", "no", "disconnected"}:
-        return False
-    return None

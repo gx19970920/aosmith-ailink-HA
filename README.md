@@ -1,9 +1,95 @@
 # A. O. Smith China AILink for Home Assistant
 
-This workspace contains a first-pass Home Assistant custom integration for the
-China A. O. Smith app (`AOSmartHome_release_2.3.1_signed.apk`).
+Home Assistant custom integration for A. O. Smith China wall-hung boilers via the AI-Link cloud (`AOSmartHome` / `ailink-api.hotwater.com.cn`).
 
-APK strings show these likely cloud endpoints:
+## What's New in v0.3.0 (Clean Refactor)
+
+- **Native Boiler Entity Matrix (Scheme B)**:
+  - `water_heater` (`domestic_hot_water`): native domestic hot-water control with target temperature (35–60°C or device bounds) and zero-cold-water operation modes (`off` / `one_key` / `24h`).
+  - `climate` (`space_heating`): dedicated space-heating thermostat supporting `HVACMode.OFF` / `HVACMode.HEAT`, explicit `TURN_ON` / `TURN_OFF` features, and burner-linked `hvac_action` (`OFF` / `HEATING` / `IDLE`).
+  - `select` (`quick_wash_mode`): unified zero-cold-water / quick-wash selector (`off` / `one_key` / `24h`) replacing the two mutually-exclusive switches.
+  - `binary_sensor`: CO over-standard alarm (`CO`), burner flame status (`HEAT`), and diagnostic fault alert (`PROBLEM`).
+  - `sensor`: 10 normalized, strongly typed sensors including heating water pressure (bar), CO concentration/status, heating outlet/return/target temperatures, domestic hot-water current/target temperatures, flow rate (`L/min`), cumulative burning time (`d`), and diagnostic fault code.
+  - **Automatic cleanup of retired v0.2.x entities**: on upgrade, legacy `climate.*_hot_water` and redundant `switch.*` (`heating_mode`, `one_key_quick_wash`, `quick_wash_24h`) entity registry entries are removed automatically.
+- **Two-Step Auto-Discovery Setup, Reauth & Reconfigure**:
+  - Step 1 validates Access Token (recommended) or mobile + password and automatically discovers `user_id`, `family_id`, `mobile`, and available devices.
+  - Step 2 lets you select the discovered boiler from a dropdown or manually complete/override identifiers.
+  - Supports Home Assistant native **Reauthentication** (`reauth`) when tokens expire and **Reconfigure** (`reconfigure`), plus a fixed Options Flow that preserves existing tokens when left blank.
+- **Core Stability Fixes**:
+  - Eliminated blank-option token wipe and deprecated `OptionsFlow.config_entry` assignment.
+  - Persisted refreshed tokens back to `ConfigEntry` after automatic re-login.
+  - Merged all `statusInfo.events[*]` blocks instead of only `events[0]`, and removed generic `status` from online detection.
+  - Targeted optimistic cache updates (only real device keys), normalized numeric/boolean unlock (`"45" == 45.0`), debounced delayed cloud verification refresh, and exponential backoff on unsupported `startRealTimeData` endpoints.
+  - Full `translation_key` bilingual localization (`en` / `zh-Hans`) and real device `available` state tracking.
+- **One-Click Sanitized Diagnostics**:
+  - Download full flattened `raw` and `realtime` payloads from Home Assistant's **Download diagnostics** button with automatic redaction of tokens, passwords, phone numbers, `userId`, `familyId`, `deviceId`, and serial numbers.
+
+> **Upgrading from v0.2.x**: Because v0.3.0 adopts the clean Home Assistant entity model, retired `climate.*_hot_water` and `switch.*` entities are automatically removed. Please re-bind any existing dashboard cards or automations to `water_heater.*_domestic_hot_water`, `select.*_quick_wash_mode`, and `climate.*_space_heating`.
+
+## Installation
+
+### Via HACS (Recommended)
+
+1. Add `https://github.com/gx19970920/aosmith-ailink-HA` as a custom repository (Category: Integration) in HACS.
+2. Install **A. O. Smith AILink** and restart Home Assistant.
+3. Go to **Settings > Devices & services > Add integration** and search for **A. O. Smith AILink**.
+
+### Manual Installation
+
+Copy `custom_components/aosmith_ailink` into your Home Assistant `config/custom_components/` directory, restart Home Assistant, then add **A. O. Smith AILink** from **Settings > Devices & services**.
+
+## Configuration
+
+1. **Step 1 (Credentials)**: Enter your **Access Token** (recommended) or login **Mobile + Password**. The integration validates your credentials and automatically discovers your family and devices.
+2. **Step 2 (Device)**: Pick your wall-hung boiler from the discovered list (or enter `device_id` manually if discovery returned empty) and confirm `mobile`, `user_id`, and `family_id` required by `/device/invokeMethod`.
+3. **Options / Reconfigure / Reauth**:
+   - Use **Configure** (Options) to adjust polling interval, SSL verification, or rotate your Access Token (leaving the token field blank keeps the existing token).
+   - Use **Reconfigure** to edit connection URL, credentials, or identifiers.
+   - If a token expires and cannot be refreshed automatically, Home Assistant will prompt you to **Reauthenticate**.
+
+## Entities
+
+| Platform | Entity Key | Description |
+| --- | --- | --- |
+| `water_heater` | `domestic_hot_water` | Domestic hot-water temperature & quick-wash operation mode (`off` / `one_key` / `24h`) |
+| `climate` | `space_heating` | Space heating mode (`OFF` / `HEAT`), target temp, and burner `hvac_action` (`OFF` / `HEATING` / `IDLE`) |
+| `select` | `quick_wash_mode` | Zero-cold-water / quick-wash cruise mode (`off` / `one_key` / `24h`) |
+| `binary_sensor` | `co_alarm` | CO over-standard alarm |
+| `binary_sensor` | `burner_flame` | Boiler burner flame active state |
+| `binary_sensor` | `fault` | Diagnostic fault indicator |
+| `sensor` | `heating_water_pressure` | Heating water pressure (`bar`) |
+| `sensor` | `co_concentration` | CO status (`normal` / `abnormal`) or numeric concentration |
+| `sensor` | `heating_outlet_temperature` | Heating outlet water temperature (`°C`) |
+| `sensor` | `heating_return_temperature` | Heating return water temperature (`°C`) |
+| `sensor` | `heating_target_temperature` | Heating target water temperature (`°C`) |
+| `sensor` | `domestic_hot_water_current_temperature` | Domestic hot-water current temperature (`°C`) |
+| `sensor` | `domestic_hot_water_target_temperature` | Domestic hot-water target temperature (`°C`) |
+| `sensor` | `domestic_hot_water_flow_rate` | Domestic hot-water flow rate (`L/min`) |
+| `sensor` | `cumulative_burning_time` | Cumulative burning time (`d`) |
+| `sensor` | `fault_code` | Diagnostic fault code |
+
+## Services
+
+All services treat `device_id` as optional when a single device is configured.
+
+- `aosmith_ailink.set_heating`: turn space heating on/off (`enabled: true | false`).
+- `aosmith_ailink.set_quick_wash_mode`: set zero-cold-water mode (`mode: off | one_key | 24h`).
+- `aosmith_ailink.start_one_key_quick_wash`: start one-key quick wash (`SetCruiseOnOff = 1`).
+- `aosmith_ailink.start_24h_quick_wash`: start 24-hour quick wash (`SetCruiseOnOff = 2`).
+- `aosmith_ailink.stop_quick_wash`: stop quick wash (`SetCruiseOnOff = 0`).
+- `aosmith_ailink.invoke_method`: send a raw `/device/invokeMethod` payload for advanced debugging.
+
+```yaml
+service: aosmith_ailink.set_quick_wash_mode
+data:
+  mode: one_key
+```
+
+## Diagnostics & Privacy
+
+Use **Settings > Devices & services > A. O. Smith AILink > ⋮ > Download diagnostics** to export a redacted JSON snapshot of your boiler's `raw` and `realtime` payloads for troubleshooting or discovering additional model-specific fields. Access tokens, passwords, phone numbers, `userId`, `familyId`, `deviceId`, and serial numbers are automatically redacted.
+
+## Cloud Endpoints Reference
 
 - `https://ailink-api.hotwater.com.cn`
 - `/AiLinkService/user/login`
@@ -14,102 +100,14 @@ APK strings show these likely cloud endpoints:
 - `/AiLinkService/device/getDeviceList`
 - `/AiLinkService/device/getUserDeviceList`
 - `/AiLinkService/device/invokeMethod`
+- `/AiLinkService/tsDevice/startRealTimeData`
 
-## Install
+## Development & Testing
 
-Copy `custom_components/aosmith_ailink` into the Home Assistant
-`config/custom_components/` directory, restart Home Assistant, then add
-`A. O. Smith AILink` from Settings > Devices & services.
+Run the unit test suite locally with pytest:
 
-Token mode is safest for early testing. Password login is scaffolded, but the
-app may require SMS or Tencent captcha for some accounts. For control calls,
-also enter `mobile`, `user_id`, `family_id`, and `device_id`. The app sends the
-mobile number as `currUserMobile`, so token-only configurations still need it.
-
-## Debugging
-
-After setup, inspect the current and target water-temperature sensors. Cloud
-payloads remain in memory for field mapping; no raw-state sensor is exposed.
-
-Developer Tools can call:
-
-```yaml
-service: aosmith_ailink.invoke_method
-data:
-  device_id: "your-device-id"
-  method: "SetTemperature"
-  params:
-    productType: "24"
-    deviceType: "LL1GBQ24-E10"
-    inputData:
-      CommandValue: "44"
-      CommandType: "0"
+```bash
+python -m pytest
 ```
 
-For the captured wall-hung boiler payload, `SetTemperature` with
-`CommandType: "0"` controls domestic hot-water target temperature. The state
-field is `waterTEMP`.
-
-## Confirmed Services
-
-The following captured app commands are integrated as Home Assistant services:
-
-```yaml
-service: aosmith_ailink.set_heating
-data:
-  enabled: true
-```
-
-`set_heating` sends `SetHeatingOnOff` with `CommandValue: "1"` when enabled,
-and `CommandValue: "0"` when disabled.
-
-```yaml
-service: aosmith_ailink.start_one_key_quick_wash
-```
-
-`start_one_key_quick_wash` sends `SetCruiseOnOff`, `invokeChannel: "0"`,
-`CommandValue: "1"`.
-
-```yaml
-service: aosmith_ailink.start_24h_quick_wash
-```
-
-`start_24h_quick_wash` sends `SetCruiseOnOff`, `invokeChannel: "0"`,
-`CommandValue: "2"`.
-
-## Switch Entities
-
-The integration also exposes quick-wash modes as mutually-exclusive switches:
-
-- `switch.aosmith_<device_id>_one_key_quick_wash`
-- `switch.aosmith_<device_id>_quick_wash_24h`
-
-Only one quick-wash mode can be active. Turning on one mode sends
-`SetCruiseOnOff` with that mode's `CommandValue`, so the other mode is treated
-as off after the next refresh. Turning either switch off sends
-`SetCruiseOnOff` with `CommandValue: "0"`.
-
-## v0.2.0 更新亮点
-
-- **防状态弹回机制**：重构 Coordinator 乐观状态管理，在操作开关或修改设定温度后提供 30 秒平滑过渡期，彻底解决云端上报延迟导致的前端状态瞬间回弹。
-- **采暖实体完善**：采暖温控实体（`space_heating`）现已原生支持 `HVACMode.HEAT` 与 `HVACMode.OFF`，可直接在温控卡片上开/关采暖。
-- **统计图表支持**：为采暖水压（bar）、出回水温度、生活热水温度、流量及燃烧时间补充标准 `device_class` 与 `state_class`，支持 Home Assistant 长期统计与历史曲线。
-- **动态选项流（Options Flow）**：支持在集成界面直接热更新轮询频率及 Access Token，无需重装集成。
-- **凭证过期自动重连**：当使用账号密码模式且 Token 失效时，客户端自动完成登录换票并无缝重试指令。
-- **中文语言包**：新增 `zh-Hans` 本地化翻译。
-
-## 隐私与云端备份
-
-本仓库包含完整 Home Assistant 集成源码与使用文档。账号、手机号、密码、
-访问令牌、家庭 ID 和设备 ID 仅在 Home Assistant 配置界面填写，不写入代码。
-Home Assistant 会在自己的配置目录保存这些配置，请保护好该目录及其备份。
-
-`apk_analysis/` 是本地 APK 研究材料，包含反编译 DEX、字符串提取结果和证书库，
-可能夹带第三方应用内置密钥，不纳入 GitHub。APK、抓包、日志、环境配置、
-Home Assistant `.storage/` 和 `secrets.yaml` 也由 `.gitignore` 排除；原文件仍在本地。
-整理后的公开协议信息和命令格式保留在本文与源码中。
-
-运行日志只记录请求路径、HTTP 状态或完成事件，不输出完整云端响应。
-分享诊断信息前仍需移除账号、令牌、设备标识、地址和网络信息。
-
-本项目为非官方实验性集成，密码登录及云端接口兼容性仍需实机验证。
+This is an unofficial community integration; cloud API compatibility may vary across boiler models.
