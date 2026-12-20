@@ -144,6 +144,8 @@ async def test_scheme_b_platforms_and_entities() -> None:
     assert wh.supported_features == (
         WaterHeaterEntityFeature.TARGET_TEMPERATURE | WaterHeaterEntityFeature.OPERATION_MODE
     )
+    assert wh._attr_precision == 1.0
+    assert wh._attr_target_temperature_step == 1.0
     assert wh.available is True
     assert wh.current_temperature == 43.0
     assert wh.target_temperature == 45.0

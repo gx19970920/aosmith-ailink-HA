@@ -11,7 +11,11 @@ from homeassistant.const import CONF_PASSWORD, CONF_SCAN_INTERVAL, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
 from custom_components.aosmith_ailink import resolve_access_token
-from custom_components.aosmith_ailink.api import AOSmithApiError, AOSmithAuthError
+from custom_components.aosmith_ailink.api import (
+    AOSmithApiError,
+    AOSmithAuthError,
+    AOSmithConnectionError,
+)
 from custom_components.aosmith_ailink.config_flow import (
     AOSmithConfigFlow,
     AOSmithOptionsFlow,
@@ -34,17 +38,31 @@ from custom_components.aosmith_ailink.models import (
 )
 
 
-def _make_flow(hass: HomeAssistant, discovery: AOSmithDiscoveryResult | Exception) -> AOSmithConfigFlow:
+def _make_flow(
+    hass: HomeAssistant,
+    discovery: AOSmithDiscoveryResult | Exception,
+    manual_devices: list[AOSmithDevice] | Exception | None = None,
+) -> AOSmithConfigFlow:
     flow = AOSmithConfigFlow()
     flow.hass = hass
     flow.context = {}
+    flow._captured_validate_kwargs: list[dict[str, Any]] = []  # type: ignore[attr-defined]
+    flow._captured_manual_kwargs: list[dict[str, Any]] = []  # type: ignore[attr-defined]
 
     async def _fake_validate(**kwargs: Any) -> AOSmithDiscoveryResult:
+        flow._captured_validate_kwargs.append(dict(kwargs))  # type: ignore[attr-defined]
         if isinstance(discovery, Exception):
             raise discovery
         return discovery
 
+    async def _fake_manual(**kwargs: Any) -> list[AOSmithDevice]:
+        flow._captured_manual_kwargs.append(dict(kwargs))  # type: ignore[attr-defined]
+        if isinstance(manual_devices, Exception):
+            raise manual_devices
+        return list(manual_devices or [])
+
     flow._async_validate_and_discover = _fake_validate  # type: ignore[method-assign]
+    flow._async_validate_manual_device = _fake_manual  # type: ignore[method-assign]
     return flow
 
 
@@ -112,11 +130,20 @@ async def test_user_flow_validation_and_error_handling() -> None:
     )
     assert auth_fail["errors"]["base"] == "invalid_auth"
 
-    flow_conn = _make_flow(hass, AOSmithApiError("timeout"))
+    flow_conn = _make_flow(hass, AOSmithConnectionError("timeout"))
     conn_fail = await flow_conn.async_step_user(
         {CONF_BASE_URL: DEFAULT_BASE_URL, CONF_ACCESS_TOKEN: "tok"}
     )
     assert conn_fail["errors"]["base"] == "cannot_connect"
+
+    # Non-connection HTTP 200 business error falls through gracefully to Step 2 manual entry.
+    flow_biz = _make_flow(hass, AOSmithApiError("familyId required"))
+    step2_form = await flow_biz.async_step_user(
+        {CONF_BASE_URL: DEFAULT_BASE_URL, CONF_ACCESS_TOKEN: "tok"}
+    )
+    assert step2_form["type"] == "form"
+    assert step2_form["step_id"] == "device"
+    assert step2_form["description_placeholders"] == {"discovered_count": "0"}
 
 
 async def test_options_flow_uses_readonly_config_entry_and_preserves_blank_token() -> None:
@@ -199,6 +226,7 @@ async def test_reauth_and_reconfigure_flows() -> None:
 
     done = await reauth_flow.async_step_reauth_confirm({CONF_ACCESS_TOKEN: "refreshed-token"})
     assert done == {"type": "abort", "reason": "reauth_successful"}
+    assert reauth_flow._captured_validate_kwargs[0]["device_id"] == "dev-1"  # type: ignore[attr-defined]
     assert entry.data[CONF_ACCESS_TOKEN] == "refreshed-token"
     assert CONF_ACCESS_TOKEN not in entry.options
     assert entry.entry_id in hass.config_entries.reloaded
@@ -227,6 +255,7 @@ async def test_reauth_and_reconfigure_flows() -> None:
         }
     )
     assert r_done == {"type": "abort", "reason": "reconfigure_successful"}
+    assert reconf_flow._captured_validate_kwargs[0]["device_id"] == "dev-1"  # type: ignore[attr-defined]
     assert entry.data[CONF_ACCESS_TOKEN] == "refreshed-token"
     assert entry.data[CONF_PASSWORD] == "old-password"
     assert entry.data[CONF_SCAN_INTERVAL] == 120
@@ -241,7 +270,14 @@ async def test_user_flow_manual_fallback_when_no_devices_discovered() -> None:
         families=[],
         devices=[],
     )
-    flow = _make_flow(hass, discovery)
+    validated_device = AOSmithDevice(
+        device_id="manual-dev-9",
+        name="Manual Boiler",
+        model="LL1GBQ24-E10",
+        online=True,
+        raw={"familyId": "f-manual"},
+    )
+    flow = _make_flow(hass, discovery, manual_devices=[validated_device])
 
     step1 = await flow.async_step_user(
         {
@@ -266,8 +302,21 @@ async def test_user_flow_manual_fallback_when_no_devices_discovered() -> None:
         }
     )
     assert created["type"] == "create_entry"
-    assert created["title"] == "A. O. Smith AILink"
+    assert created["title"] == "Manual Boiler"
+    assert flow._captured_manual_kwargs[0]["device_id"] == "manual-dev-9"  # type: ignore[attr-defined]
+    assert flow._captured_manual_kwargs[0]["family_id"] == "f-manual"  # type: ignore[attr-defined]
     assert created["data"][CONF_DEVICE_ID] == "manual-dev-9"
     assert created["data"][CONF_USER_ID] == "u-manual"
     assert created["data"][CONF_FAMILY_ID] == "f-manual"
     assert created["data"][CONF_MOBILE] == "13700137000"
+
+    # Manual validation error is surfaced cleanly on Step 2.
+    flow_fail = _make_flow(hass, discovery, manual_devices=AOSmithConnectionError("unreachable"))
+    await flow_fail.async_step_user(
+        {CONF_BASE_URL: DEFAULT_BASE_URL, CONF_ACCESS_TOKEN: "token-manual"}
+    )
+    failed_step2 = await flow_fail.async_step_device(
+        {CONF_DEVICE_ID: "manual-dev-9", CONF_FAMILY_ID: "f-manual"}
+    )
+    assert failed_step2["type"] == "form"
+    assert failed_step2["errors"]["base"] == "cannot_connect"

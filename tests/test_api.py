@@ -11,10 +11,12 @@ from custom_components.aosmith_ailink.api import (
     AOSmithApiError,
     AOSmithAuthError,
     AOSmithClient,
+    AOSmithConnectionError,
     _extract_devices,
     _merge_status_payload,
 )
 from custom_components.aosmith_ailink.const import (
+    ENDPOINT_DEVICE_CURR_INFO,
     ENDPOINT_DEVICE_LIST,
     ENDPOINT_FAMILY_LIST,
     ENDPOINT_HOMEPAGE_V2,
@@ -265,3 +267,67 @@ async def test_quick_wash_and_temperature_command_payloads() -> None:
 
     with pytest.raises(AOSmithApiError):
         await client.async_set_quick_wash_mode("d1", "invalid")
+
+
+async def test_connection_error_vs_business_error_in_discovery() -> None:
+    # 1. HTTP 500 raises AOSmithConnectionError during discovery
+    client_500 = AOSmithClient(
+        FakeSession(lambda call: FakeResponse(500, "Internal Server Error")),
+        "https://ailink-api.hotwater.com.cn",
+        access_token="valid-token",
+    )
+    with pytest.raises(AOSmithConnectionError):
+        await client_500.async_discover_account()
+
+    # 2. HTTP 200 business error (missing familyId/userId) degrades gracefully to empty discovery
+    client_biz = AOSmithClient(
+        FakeSession(lambda call: FakeResponse(200, {"code": 5001, "message": "familyId required"})),
+        "https://ailink-api.hotwater.com.cn",
+        access_token="valid-token",
+    )
+    result = await client_biz.async_discover_account()
+    assert result.access_token == "valid-token"
+    assert result.families == []
+    assert result.devices == []
+
+
+async def test_get_families_passes_user_context_and_known_device_prefers_curr_info() -> None:
+    def responder(call: dict[str, Any]) -> FakeResponse:
+        if call["url"].endswith(ENDPOINT_FAMILY_LIST):
+            return FakeResponse(200, {"code": 0, "data": [{"familyId": "fam-1", "familyName": "Home"}]})
+        if call["url"].endswith(ENDPOINT_DEVICE_CURR_INFO):
+            return FakeResponse(
+                200,
+                {
+                    "code": 0,
+                    "data": [
+                        {
+                            "deviceId": "dev-42",
+                            "deviceName": "Verified Boiler",
+                            "online": 1,
+                        }
+                    ],
+                },
+            )
+        return FakeResponse(500, "should not hit fallback")
+
+    session = FakeSession(responder)
+    client = AOSmithClient(
+        session,
+        "https://ailink-api.hotwater.com.cn",
+        access_token="tok",
+        user_id="u-42",
+        mobile="13800138000",
+        family_id="fam-1",
+        device_id="dev-42",
+    )
+
+    await client.async_get_families()
+    assert session.calls[0]["json"] == {"userId": "u-42", "currUserMobile": "13800138000"}
+
+    session.calls.clear()
+    discovered = await client.async_discover_account()
+    assert len(discovered.devices) == 1
+    assert discovered.devices[0].device_id == "dev-42"
+    assert session.calls[0]["url"].endswith(ENDPOINT_DEVICE_CURR_INFO)
+    assert session.calls[0]["json"] == {"familyId": "fam-1", "deviceId": "dev-42"}

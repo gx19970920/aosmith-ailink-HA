@@ -83,6 +83,6 @@ set_quick_wash_mode:
       selector:
         select:
           options:
-            - off
-            - one_key
-            - 24h
+            - "off"
+            - "one_key"
+            - "24h"

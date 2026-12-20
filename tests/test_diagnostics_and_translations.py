@@ -107,9 +107,13 @@ def test_translations_and_manifest_and_services_yaml() -> None:
     assert manifest["domain"] == DOMAIN
 
     strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
+    en_json = json.loads(
+        (COMPONENT_DIR / "translations" / "en.json").read_text(encoding="utf-8")
+    )
     zh_hans = json.loads(
         (COMPONENT_DIR / "translations" / "zh-Hans.json").read_text(encoding="utf-8")
     )
+    assert en_json == strings
 
     def _collect_keys(obj, prefix=""):
         keys = set()
@@ -131,6 +135,11 @@ def test_translations_and_manifest_and_services_yaml() -> None:
     assert services["invoke_method"]["fields"]["device_id"]["required"] is False
     assert "stop_quick_wash" in services
     assert "set_quick_wash_mode" in services
+    quick_wash_options = services["set_quick_wash_mode"]["fields"]["mode"]["selector"]["select"][
+        "options"
+    ]
+    assert quick_wash_options == ["off", "one_key", "24h"]
+    assert all(isinstance(opt, str) for opt in quick_wash_options)
 
 
 def test_no_hardcoded_chinese_entity_names_or_duplicate_helpers() -> None:

@@ -64,6 +64,7 @@ class AOSmithWaterHeater(AOSmithEntity, WaterHeaterEntity):
     entity_description = DOMESTIC_HOT_WATER_DESCRIPTION
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_precision = PRECISION_WHOLE
+    _attr_target_temperature_step = 1.0
     _attr_supported_features = (
         WaterHeaterEntityFeature.TARGET_TEMPERATURE
         | WaterHeaterEntityFeature.OPERATION_MODE

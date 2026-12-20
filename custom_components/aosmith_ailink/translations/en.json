@@ -1,0 +1,231 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "A. O. Smith AILink",
+        "description": "Sign in to A. O. Smith China AILink cloud. Provide an Access Token (recommended) or your login mobile number and password to automatically discover your family and boiler.",
+        "data": {
+          "base_url": "Base URL",
+          "access_token": "Access token",
+          "username": "Login mobile number",
+          "password": "Password",
+          "verify_ssl": "Verify SSL"
+        }
+      },
+      "device": {
+        "title": "Select Wall-Hung Boiler",
+        "description": "Discovered {discovered_count} device(s). Select your boiler and verify or complete the account identifiers required for control commands.",
+        "data": {
+          "device_id": "Device",
+          "mobile": "Mobile number",
+          "user_id": "User ID",
+          "family_id": "Family ID",
+          "scan_interval": "Scan interval (seconds)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate A. O. Smith AILink",
+        "description": "Your AILink access token has expired or is no longer valid. Enter a new Access Token or login with your mobile number and password.",
+        "data": {
+          "access_token": "Access token",
+          "username": "Login mobile number",
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure A. O. Smith AILink",
+        "description": "Update connection settings, credentials, or device identifiers. Leave Access Token or Password blank to keep the existing value.",
+        "data": {
+          "base_url": "Base URL",
+          "access_token": "Access token (leave blank to keep current)",
+          "mobile": "Mobile number",
+          "username": "Login mobile number",
+          "password": "Password (leave blank to keep current)",
+          "user_id": "User ID",
+          "family_id": "Family ID",
+          "device_id": "Device ID",
+          "scan_interval": "Scan interval (seconds)",
+          "verify_ssl": "Verify SSL"
+        }
+      }
+    },
+    "error": {
+      "auth_required": "Enter either an access token or both login mobile number and password.",
+      "invalid_url": "Enter a valid http or https URL.",
+      "invalid_auth": "Authentication failed. Check your access token or account credentials.",
+      "cannot_connect": "Unable to connect to A. O. Smith AILink cloud.",
+      "device_required": "Select a discovered device or enter a valid device ID."
+    },
+    "abort": {
+      "already_configured": "This device is already configured.",
+      "reauth_successful": "Reauthentication succeeded.",
+      "reconfigure_successful": "Reconfiguration succeeded.",
+      "unknown_entry": "Configuration entry could not be found."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "A. O. Smith AILink Options",
+        "description": "Adjust polling interval, SSL verification, or update your Access Token (leave blank to keep the current token).",
+        "data": {
+          "scan_interval": "Scan interval (seconds)",
+          "access_token": "Access token (leave blank to keep current)",
+          "verify_ssl": "Verify SSL"
+        }
+      }
+    }
+  },
+  "entity": {
+    "water_heater": {
+      "domestic_hot_water": {
+        "name": "Domestic hot water",
+        "state": {
+          "off": "Standard",
+          "one_key": "One-key quick wash",
+          "24h": "24-hour quick wash"
+        }
+      }
+    },
+    "climate": {
+      "space_heating": {
+        "name": "Space heating"
+      }
+    },
+    "select": {
+      "quick_wash_mode": {
+        "name": "Quick wash mode",
+        "state": {
+          "off": "Off",
+          "one_key": "One-key quick wash",
+          "24h": "24-hour quick wash"
+        }
+      }
+    },
+    "binary_sensor": {
+      "co_alarm": {
+        "name": "CO alarm"
+      },
+      "burner_flame": {
+        "name": "Burner flame"
+      },
+      "fault": {
+        "name": "Fault"
+      }
+    },
+    "sensor": {
+      "heating_water_pressure": {
+        "name": "Heating water pressure"
+      },
+      "co_concentration": {
+        "name": "CO concentration",
+        "state": {
+          "normal": "Normal",
+          "abnormal": "Abnormal"
+        }
+      },
+      "heating_outlet_temperature": {
+        "name": "Heating outlet temperature"
+      },
+      "heating_return_temperature": {
+        "name": "Heating return temperature"
+      },
+      "heating_target_temperature": {
+        "name": "Heating target temperature"
+      },
+      "domestic_hot_water_current_temperature": {
+        "name": "Hot water current temperature"
+      },
+      "domestic_hot_water_target_temperature": {
+        "name": "Hot water target temperature"
+      },
+      "domestic_hot_water_flow_rate": {
+        "name": "Domestic hot-water flow rate"
+      },
+      "cumulative_burning_time": {
+        "name": "Cumulative burning time"
+      },
+      "fault_code": {
+        "name": "Fault code"
+      }
+    }
+  },
+  "services": {
+    "invoke_method": {
+      "name": "Invoke device method",
+      "description": "Send a raw /device/invokeMethod command to an A. O. Smith device.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Optional when device_id is configured in the integration."
+        },
+        "method": {
+          "name": "Method",
+          "description": "Cloud method identifier, e.g. SetTemperature or SetHeatingOnOff."
+        },
+        "params": {
+          "name": "Params",
+          "description": "JSON object passed to the method."
+        }
+      }
+    },
+    "set_heating": {
+      "name": "Set heating",
+      "description": "Turn the wall-hung boiler space-heating function on or off.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Optional when device_id is configured in the integration."
+        },
+        "enabled": {
+          "name": "Enabled",
+          "description": "True turns space heating on; false turns it off."
+        }
+      }
+    },
+    "start_one_key_quick_wash": {
+      "name": "Start one-key quick wash",
+      "description": "Start one-key zero-cold-water quick wash (SetCruiseOnOff = 1).",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Optional when device_id is configured in the integration."
+        }
+      }
+    },
+    "start_24h_quick_wash": {
+      "name": "Start 24-hour quick wash",
+      "description": "Start 24-hour zero-cold-water quick wash (SetCruiseOnOff = 2).",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Optional when device_id is configured in the integration."
+        }
+      }
+    },
+    "stop_quick_wash": {
+      "name": "Stop quick wash",
+      "description": "Stop zero-cold-water quick wash cruise mode (SetCruiseOnOff = 0).",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Optional when device_id is configured in the integration."
+        }
+      }
+    },
+    "set_quick_wash_mode": {
+      "name": "Set quick wash mode",
+      "description": "Set zero-cold-water quick wash mode to off, one_key, or 24h.",
+      "fields": {
+        "device_id": {
+          "name": "Device ID",
+          "description": "Optional when device_id is configured in the integration."
+        },
+        "mode": {
+          "name": "Mode",
+          "description": "Target mode: off, one_key, or 24h."
+        }
+      }
+    }
+  }
+}

@@ -61,6 +61,10 @@ class AOSmithApiError(Exception):
     """Raised when the AILink cloud returns an error."""
 
 
+class AOSmithConnectionError(AOSmithApiError):
+    """Raised when the AILink cloud cannot be reached or returns an HTTP/transport error."""
+
+
 class AOSmithAuthError(AOSmithApiError):
     """Raised when AILink cloud authentication or token validation fails."""
 
@@ -176,12 +180,18 @@ class AOSmithClient:
     async def async_get_families(self) -> dict[str, Any]:
         """Fetch family information."""
 
+        payload: dict[str, Any] = {}
+        if self._user_id:
+            payload["userId"] = self._user_id
+        if self._mobile:
+            payload["currUserMobile"] = self._mobile
+
         try:
-            return await self._request("POST", ENDPOINT_FAMILY_LIST, json={})
+            return await self._request("POST", ENDPOINT_FAMILY_LIST, json=payload)
         except AOSmithAuthError:
             raise
         except AOSmithApiError:
-            return await self._request("POST", ENDPOINT_FAMILY_INDEX, json={})
+            return await self._request("POST", ENDPOINT_FAMILY_INDEX, json=payload)
 
     async def async_get_devices(
         self,
@@ -203,7 +213,7 @@ class AOSmithClient:
                 ENDPOINT_DEVICE_LIST,
                 ENDPOINT_USER_DEVICE_LIST,
             )
-            if filter_configured and self._device_id
+            if self._device_id
             else (
                 ENDPOINT_HOMEPAGE_V2,
                 ENDPOINT_DEVICE_LIST,
@@ -213,14 +223,19 @@ class AOSmithClient:
         )
 
         errors: list[Exception] = []
+        conn_errors: list[AOSmithConnectionError] = []
         for endpoint in endpoints:
             try:
                 request_payload = dict(payload)
-                if endpoint == ENDPOINT_DEVICE_CURR_INFO and filter_configured and self._device_id:
+                if endpoint == ENDPOINT_DEVICE_CURR_INFO and self._device_id:
                     request_payload["deviceId"] = self._device_id
                 data = await self._request("POST", endpoint, json=request_payload)
             except AOSmithAuthError:
                 raise
+            except AOSmithConnectionError as err:
+                conn_errors.append(err)
+                errors.append(err)
+                continue
             except AOSmithApiError as err:
                 errors.append(err)
                 continue
@@ -235,7 +250,10 @@ class AOSmithClient:
                 return devices
 
         if errors:
-            raise AOSmithApiError("; ".join(str(err) for err in errors))
+            message = "; ".join(str(err) for err in errors)
+            if len(conn_errors) == len(errors):
+                raise AOSmithConnectionError(message)
+            raise AOSmithApiError(message)
         return []
 
     async def async_discover_account(self) -> AOSmithDiscoveryResult:
@@ -253,43 +271,80 @@ class AOSmithClient:
             user_id = user_id or clean_str(_find_first_nested(login_data, USER_ID_KEYS))
             mobile = mobile or clean_str(_find_first_nested(login_data, MOBILE_KEYS))
 
-        families: list[AOSmithFamily] = []
-        family_error: AOSmithApiError | None = None
-        try:
-            family_data = await self.async_get_families()
-            families = _extract_families(family_data)
-            user_id = user_id or clean_str(_find_first_nested(family_data, USER_ID_KEYS))
-            mobile = mobile or clean_str(_find_first_nested(family_data, MOBILE_KEYS))
-        except AOSmithAuthError:
-            raise
-        except AOSmithApiError as err:
-            family_error = err
-
         discovered_devices: dict[str, AOSmithDevice] = {}
-        device_error: AOSmithApiError | None = None
-        target_family_ids: list[str | None] = [fam.family_id for fam in families]
-        if self._family_id and self._family_id not in target_family_ids:
-            target_family_ids.insert(0, self._family_id)
-        if not target_family_ids:
-            target_family_ids = [None]
+        families: list[AOSmithFamily] = []
+        conn_errors: list[AOSmithConnectionError] = []
+        had_http_200_response = login_data is not None
 
-        for fid in target_family_ids:
+        # When device_id is already known (e.g. reauth/reconfigure), validate directly
+        # via getDeviceCurrInfo first instead of relying on parameterless family endpoints.
+        if self._device_id:
             try:
-                devices = await self.async_get_devices(family_id=fid, filter_configured=False)
+                direct_devices = await self.async_get_devices(
+                    family_id=self._family_id,
+                    filter_configured=True,
+                )
             except AOSmithAuthError:
                 raise
-            except AOSmithApiError as err:
-                device_error = err
-                continue
-            for device in devices:
-                if fid:
-                    device.raw.setdefault("familyId", fid)
-                discovered_devices.setdefault(device.device_id, device)
-                user_id = user_id or clean_str(lookup(device.raw, USER_ID_KEYS))
-                mobile = mobile or clean_str(lookup(device.raw, MOBILE_KEYS))
+            except AOSmithConnectionError as err:
+                conn_errors.append(err)
+            except AOSmithApiError:
+                had_http_200_response = True
+            else:
+                had_http_200_response = True
+                for device in direct_devices:
+                    if self._family_id:
+                        device.raw.setdefault("familyId", self._family_id)
+                    discovered_devices.setdefault(device.device_id, device)
+                    user_id = user_id or clean_str(lookup(device.raw, USER_ID_KEYS))
+                    mobile = mobile or clean_str(lookup(device.raw, MOBILE_KEYS))
 
-        if not families and not discovered_devices and family_error and device_error:
-            raise AOSmithApiError(f"{family_error}; {device_error}")
+        if not discovered_devices or not self._family_id or not user_id:
+            try:
+                family_data = await self.async_get_families()
+            except AOSmithAuthError:
+                raise
+            except AOSmithConnectionError as err:
+                conn_errors.append(err)
+            except AOSmithApiError:
+                had_http_200_response = True
+            else:
+                had_http_200_response = True
+                families = _extract_families(family_data)
+                user_id = user_id or clean_str(_find_first_nested(family_data, USER_ID_KEYS))
+                mobile = mobile or clean_str(_find_first_nested(family_data, MOBILE_KEYS))
+
+        if not discovered_devices:
+            target_family_ids: list[str | None] = [fam.family_id for fam in families]
+            if self._family_id and self._family_id not in target_family_ids:
+                target_family_ids.insert(0, self._family_id)
+            if not target_family_ids:
+                target_family_ids = [None]
+
+            for fid in target_family_ids:
+                try:
+                    devices = await self.async_get_devices(
+                        family_id=fid,
+                        filter_configured=False,
+                    )
+                except AOSmithAuthError:
+                    raise
+                except AOSmithConnectionError as err:
+                    conn_errors.append(err)
+                    continue
+                except AOSmithApiError:
+                    had_http_200_response = True
+                    continue
+                had_http_200_response = True
+                for device in devices:
+                    if fid:
+                        device.raw.setdefault("familyId", fid)
+                    discovered_devices.setdefault(device.device_id, device)
+                    user_id = user_id or clean_str(lookup(device.raw, USER_ID_KEYS))
+                    mobile = mobile or clean_str(lookup(device.raw, MOBILE_KEYS))
+
+        if not families and not discovered_devices and conn_errors and not had_http_200_response:
+            raise AOSmithConnectionError("; ".join(str(err) for err in conn_errors))
 
         self._user_id = user_id
         self._mobile = mobile
@@ -578,16 +633,18 @@ class AOSmithClient:
                         return await self._request(method, path, json=json, auth=auth, retry=True)
                     raise AOSmithAuthError(f"{path} HTTP {response.status}: {text[:300]}")
                 if response.status >= 400:
-                    raise AOSmithApiError(f"{path} HTTP {response.status}: {text[:300]}")
+                    raise AOSmithConnectionError(f"{path} HTTP {response.status}: {text[:300]}")
                 try:
                     data = await response.json(content_type=None)
                 except ValueError as err:
-                    raise AOSmithApiError(f"{path} returned non-JSON: {text[:300]}") from err
+                    raise AOSmithConnectionError(f"{path} returned non-JSON: {text[:300]}") from err
         except (TimeoutError, ClientError) as err:
-            raise AOSmithApiError(f"{path} request failed: {err}") from err
+            raise AOSmithConnectionError(f"{path} request failed: {err}") from err
 
         if not isinstance(data, dict):
-            raise AOSmithApiError(f"{path} returned unexpected payload: {type(data).__name__}")
+            raise AOSmithConnectionError(
+                f"{path} returned unexpected payload: {type(data).__name__}"
+            )
 
         code = lookup(data, ("code", "status", "resultCode"), skip_empty=False)
         if code not in (None, 0, "0", 200, "200", True):

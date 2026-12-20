@@ -10,7 +10,12 @@ from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import voluptuous as vol
 
-from .api import AOSmithApiError, AOSmithAuthError, AOSmithClient
+from .api import (
+    AOSmithApiError,
+    AOSmithAuthError,
+    AOSmithClient,
+    AOSmithConnectionError,
+)
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_BASE_URL,
@@ -26,7 +31,7 @@ from .const import (
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
-from .models import AOSmithDiscoveryResult, clean_str, lookup
+from .models import AOSmithDevice, AOSmithDiscoveryResult, clean_str, lookup
 
 SCAN_INTERVAL_VALIDATOR = vol.All(
     vol.Coerce(int),
@@ -69,6 +74,7 @@ class AOSmithConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         family_id: str | None = None,
         user_id: str | None = None,
         mobile: str | None = None,
+        device_id: str | None = None,
     ) -> AOSmithDiscoveryResult:
         """Validate credentials against the cloud and discover account/devices."""
 
@@ -82,10 +88,42 @@ class AOSmithConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             family_id=family_id,
             user_id=user_id,
             mobile=mobile,
+            device_id=device_id,
             timeout=DEFAULT_TIMEOUT,
             verify_ssl=verify_ssl,
         )
         return await client.async_discover_account()
+
+    async def _async_validate_manual_device(
+        self,
+        *,
+        base_url: str,
+        access_token: str | None,
+        username: str | None,
+        password: str | None,
+        verify_ssl: bool,
+        device_id: str,
+        family_id: str | None = None,
+        user_id: str | None = None,
+        mobile: str | None = None,
+    ) -> list[AOSmithDevice]:
+        """Validate connectivity using manually supplied device_id / family_id."""
+
+        session = async_get_clientsession(self.hass, verify_ssl=verify_ssl)
+        client = AOSmithClient(
+            session,
+            base_url,
+            username=username,
+            password=password,
+            access_token=access_token,
+            family_id=family_id,
+            user_id=user_id,
+            mobile=mobile,
+            device_id=device_id,
+            timeout=DEFAULT_TIMEOUT,
+            verify_ssl=verify_ssl,
+        )
+        return await client.async_get_devices(family_id=family_id, filter_configured=True)
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         """Step 1: Collect credentials, validate with cloud, and discover devices."""
@@ -113,8 +151,23 @@ class AOSmithConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
                 except AOSmithAuthError:
                     errors["base"] = "invalid_auth"
-                except AOSmithApiError:
+                except AOSmithConnectionError:
                     errors["base"] = "cannot_connect"
+                except AOSmithApiError:
+                    # Graceful fallback: allow proceeding to Step 2 manual ID input
+                    # if parameterless discovery failed with an HTTP 200 business error.
+                    self._user_config = {
+                        CONF_BASE_URL: base_url,
+                        CONF_ACCESS_TOKEN: access_token,
+                        CONF_USERNAME: username,
+                        CONF_PASSWORD: password,
+                        CONF_VERIFY_SSL: verify_ssl,
+                    }
+                    self._discovery = AOSmithDiscoveryResult(
+                        access_token=access_token,
+                        mobile=username,
+                    )
+                    return await self.async_step_device()
                 else:
                     self._user_config = {
                         CONF_BASE_URL: base_url,
@@ -179,35 +232,57 @@ class AOSmithConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 mobile = clean_str(user_input.get(CONF_MOBILE)) or clean_str(default_mobile)
                 scan_interval = int(user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
 
-                unique_id = f"{DOMAIN}_{device_id}"
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured()
+                if selected_device is None:
+                    try:
+                        validated_devices = await self._async_validate_manual_device(
+                            base_url=self._user_config[CONF_BASE_URL],
+                            access_token=self._user_config.get(CONF_ACCESS_TOKEN),
+                            username=self._user_config.get(CONF_USERNAME),
+                            password=self._user_config.get(CONF_PASSWORD),
+                            verify_ssl=self._user_config.get(CONF_VERIFY_SSL, True),
+                            device_id=device_id,
+                            family_id=family_id,
+                            user_id=user_id,
+                            mobile=mobile,
+                        )
+                    except AOSmithAuthError:
+                        errors["base"] = "invalid_auth"
+                    except AOSmithApiError:
+                        errors["base"] = "cannot_connect"
+                    else:
+                        if validated_devices:
+                            selected_device = validated_devices[0]
 
-                entry_data: dict[str, Any] = {
-                    CONF_BASE_URL: self._user_config[CONF_BASE_URL],
-                    CONF_DEVICE_ID: device_id,
-                    CONF_SCAN_INTERVAL: scan_interval,
-                    CONF_VERIFY_SSL: self._user_config.get(CONF_VERIFY_SSL, True),
-                }
-                if self._user_config.get(CONF_ACCESS_TOKEN):
-                    entry_data[CONF_ACCESS_TOKEN] = self._user_config[CONF_ACCESS_TOKEN]
-                if self._user_config.get(CONF_USERNAME) or mobile:
-                    entry_data[CONF_USERNAME] = self._user_config.get(CONF_USERNAME) or mobile
-                if self._user_config.get(CONF_PASSWORD):
-                    entry_data[CONF_PASSWORD] = self._user_config[CONF_PASSWORD]
-                if mobile:
-                    entry_data[CONF_MOBILE] = mobile
-                if user_id:
-                    entry_data[CONF_USER_ID] = user_id
-                if family_id:
-                    entry_data[CONF_FAMILY_ID] = family_id
+                if not errors:
+                    unique_id = f"{DOMAIN}_{device_id}"
+                    await self.async_set_unique_id(unique_id)
+                    self._abort_if_unique_id_configured()
 
-                title = (
-                    selected_device.name
-                    if selected_device and selected_device.name
-                    else "A. O. Smith AILink"
-                )
-                return self.async_create_entry(title=title, data=entry_data)
+                    entry_data: dict[str, Any] = {
+                        CONF_BASE_URL: self._user_config[CONF_BASE_URL],
+                        CONF_DEVICE_ID: device_id,
+                        CONF_SCAN_INTERVAL: scan_interval,
+                        CONF_VERIFY_SSL: self._user_config.get(CONF_VERIFY_SSL, True),
+                    }
+                    if self._user_config.get(CONF_ACCESS_TOKEN):
+                        entry_data[CONF_ACCESS_TOKEN] = self._user_config[CONF_ACCESS_TOKEN]
+                    if self._user_config.get(CONF_USERNAME) or mobile:
+                        entry_data[CONF_USERNAME] = self._user_config.get(CONF_USERNAME) or mobile
+                    if self._user_config.get(CONF_PASSWORD):
+                        entry_data[CONF_PASSWORD] = self._user_config[CONF_PASSWORD]
+                    if mobile:
+                        entry_data[CONF_MOBILE] = mobile
+                    if user_id:
+                        entry_data[CONF_USER_ID] = user_id
+                    if family_id:
+                        entry_data[CONF_FAMILY_ID] = family_id
+
+                    title = (
+                        selected_device.name
+                        if selected_device and selected_device.name
+                        else "A. O. Smith AILink"
+                    )
+                    return self.async_create_entry(title=title, data=entry_data)
 
         schema_fields: dict[Any, Any] = {}
         if device_options:
@@ -275,11 +350,27 @@ class AOSmithConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         family_id=entry.data.get(CONF_FAMILY_ID),
                         user_id=entry.data.get(CONF_USER_ID),
                         mobile=entry.data.get(CONF_MOBILE),
+                        device_id=entry.data.get(CONF_DEVICE_ID),
                     )
                 except AOSmithAuthError:
                     errors["base"] = "invalid_auth"
-                except AOSmithApiError:
+                except AOSmithConnectionError:
                     errors["base"] = "cannot_connect"
+                except AOSmithApiError:
+                    # Graceful fallback: allow proceeding to Step 2 manual ID input
+                    # if parameterless discovery failed with an HTTP 200 business error.
+                    self._user_config = {
+                        CONF_BASE_URL: base_url,
+                        CONF_ACCESS_TOKEN: access_token,
+                        CONF_USERNAME: username,
+                        CONF_PASSWORD: password,
+                        CONF_VERIFY_SSL: verify_ssl,
+                    }
+                    self._discovery = AOSmithDiscoveryResult(
+                        access_token=access_token,
+                        mobile=username,
+                    )
+                    return await self.async_step_device()
                 else:
                     updated_data = dict(entry.data)
                     new_token = discovery.access_token or access_token
@@ -367,11 +458,27 @@ class AOSmithConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         family_id=family_id,
                         user_id=user_id,
                         mobile=mobile,
+                        device_id=device_id,
                     )
                 except AOSmithAuthError:
                     errors["base"] = "invalid_auth"
-                except AOSmithApiError:
+                except AOSmithConnectionError:
                     errors["base"] = "cannot_connect"
+                except AOSmithApiError:
+                    # Graceful fallback: allow proceeding to Step 2 manual ID input
+                    # if parameterless discovery failed with an HTTP 200 business error.
+                    self._user_config = {
+                        CONF_BASE_URL: base_url,
+                        CONF_ACCESS_TOKEN: access_token,
+                        CONF_USERNAME: username,
+                        CONF_PASSWORD: password,
+                        CONF_VERIFY_SSL: verify_ssl,
+                    }
+                    self._discovery = AOSmithDiscoveryResult(
+                        access_token=access_token,
+                        mobile=username,
+                    )
+                    return await self.async_step_device()
                 else:
                     updated_data: dict[str, Any] = {
                         CONF_BASE_URL: base_url,
